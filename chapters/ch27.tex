@@ -1,0 +1,1450 @@
+% chap27.tex
+% Lecture 26 — Parallel Algorithms: Parallel DFS
+% COL380: Parallel & Distributed Programming · IIT Delhi · Subodh Sharma · April 2026
+\chapter{Parallel Algorithms: Depth-First Search}
+\label{ch:parallel-dfs}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Why Graph Traversal Matters in Parallel Computing}
+\label{sec:why-parallel-graphs}
+
+Before we touch a single algorithm, we need to feel why this problem matters. Sequential graph algorithms are taught in every undergraduate course, and they work beautifully on the toy graphs in textbooks. Then you graduate, and the graphs you actually meet are nothing like that.
+
+A modern social network has billions of nodes. A road network covers an entire continent. A web graph has trillions of edges. A protein interaction network is dense and irregular. A program dependency graph from a compiler can have millions of nodes per source tree. On graphs of this size, sequential \ppterm{Depth-First Search} (DFS) is simply too slow. Even at a billion edges per second (already optimistic for a CPU), a one-trillion-edge graph takes 1000 seconds per traversal. We cannot afford that.
+
+This matters because DFS is not just a traversal. It is the foundation of an entire family of fundamental graph algorithms:
+
+\begin{itemize}
+  \item Connectivity testing (is the graph connected?)
+  \item Cycle detection (does the graph have a cycle?)
+  \item Topological ordering (a linear order respecting precedence)
+  \item Strongly connected components via Tarjan's algorithm
+  \item Articulation points and bridges
+  \item Biconnected components
+  \item Planarity testing
+\end{itemize}
+
+If we cannot parallelise DFS, we cannot parallelise any of these. So the question we are asking in this lecture is direct: \emph{can we parallelise DFS without losing what makes it DFS?}
+
+Honest spoiler: not entirely. Your first instinct might be ``surely we can compute the same DFS tree on $p$ processors as on $1$.'' That instinct is wrong, and the way it fails turns out to be deeply informative. We will show that producing the \emph{exact same} DFS tree as a sequential run is essentially a sequential problem. What we can do is produce \emph{a valid} DFS tree, possibly different from the sequential one but still satisfying every property that a correctness proof would care about. For most applications, that is enough.
+
+\begin{ppkey}
+The slogan for this lecture: we cannot parallelise the specific \emph{ordering} of sequential DFS, but we can parallelise the \emph{structure}. A valid DFS tree, with correct parent relationships and correct edge classification, is achievable in $O(\log^3 n)$ span. The sequential ordering is not.
+\end{ppkey}
+
+\paragraph{What We Just Learned}
+Real graphs are too large for sequential DFS. DFS underlies an entire family of graph algorithms, so parallelising it is not optional. We will sacrifice the specific sequential ordering to gain parallelism, while preserving the essential structural properties of a DFS tree.
+
+\paragraph{Before You Move On}
+Pick any graph algorithm you know that uses DFS internally. Ask yourself which of its outputs depend on the \emph{specific} DFS tree (the order of visits) versus the \emph{structure} of the DFS tree (parent pointers and edge classification). Topological sort, for instance: do we need the unique sequential order, or is any valid topological order acceptable?
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{The PRAM Model: Our Computational Arena}
+\label{sec:pram}
+
+We are about to make claims like ``each processor simultaneously does X'' and ``in $O(\log n)$ parallel rounds.'' These statements are meaningless without a fixed computational model. So let us pin one down.
+
+\subsection{The PRAM Abstraction}
+\label{ssec:pram-abstraction}
+
+The \ppterm{Parallel Random Access Machine} (PRAM) is the standard theoretical model for shared-memory parallel algorithms. It has $p$ processors, each with its own program counter and local registers, all sharing a single global memory of unbounded size. Every processor executes synchronously in lock-step: round 1 happens for everyone, then round 2, and so on.
+
+Think of PRAM as the shared-memory analog of an idealised single-core RAM machine. We pretend memory is uniformly fast, we pretend all processors tick at the same rate, and we pretend there is no contention. Real machines do not behave like this. But the model is still useful because it gives us a clean target for algorithm design. Every real parallel system - OpenMP threads, CUDA warps, MPI ranks - approximates PRAM in some way, and a good PRAM algorithm is the foundation for a good real-world implementation.
+
+\subsection{Memory Access Variants}
+\label{ssec:pram-variants}
+
+PRAM comes in flavours, distinguished by what happens when multiple processors hit the same memory cell in the same round:
+
+\begin{itemize}
+  \item \ppterm{EREW} (Exclusive Read, Exclusive Write): no two processors may read or write the same cell in the same round. Strictest, weakest, most realistic.
+  \item \ppterm{CREW} (Concurrent Read, Exclusive Write): many processors may read the same cell, but only one may write.
+  \item \ppterm{CRCW} (Concurrent Read, Concurrent Write): anything goes; the model must specify a tie-breaking rule for concurrent writes.
+\end{itemize}
+
+For this lecture we work in CRCW with the \emph{arbitrary winner} convention: when several processors write to the same cell simultaneously, one of them wins (we do not know which) and the rest are dropped silently. This sounds dangerous, but our algorithms will be designed so the answer is the same regardless of which writer wins. The \ppinline{visited[v] = true} write in Work Pool DFS is exactly this idempotent kind: any writer is acceptable.
+
+\subsection{Work and Span}
+\label{ssec:work-span}
+
+Two cost measures dominate parallel algorithm analysis. We need both.
+
+\begin{itemize}
+  \item \ppterm{Work} ($W$): the total number of operations performed across all processors. This is what a sequential machine would do if it executed the same algorithm. Work measures the total computation done.
+  \item \ppterm{Span} ($S$): the length of the longest chain of dependent operations. This is the time the algorithm would take on \emph{infinitely many} processors. Span measures the inherent sequential bottleneck.
+\end{itemize}
+
+The relationship between them is given by Brent's theorem: on $p$ processors, total time satisfies
+\[
+T_p \;=\; O\!\left(\frac{W}{p} \;+\; S\right).
+\]
+
+Read this carefully. With infinite processors, $W/p \to 0$ and $T_p$ is bounded below by $S$. So the span is the hard floor: no number of processors can break it. This is why span dominates parallel algorithm design.
+
+\begin{ppexample}
+Summing $n$ numbers in a tree: pair up numbers, sum each pair in parallel, then pair up the sums, and so on. Work is $W = O(n)$ (we do $n-1$ additions total). Span is $S = O(\log n)$ (the tree has $\log n$ levels). On $p$ processors, $T_p = O(n/p + \log n)$. With $p = n/\log n$ processors, we hit the optimal $T = O(\log n)$.
+\end{ppexample}
+
+A high-work, low-span algorithm beats a low-work, high-span one for parallelism. We will sometimes accept a $\log n$ factor of extra total work to shrink the span.
+
+\subsection{Compare-and-Swap: The Atomic Primitive}
+\label{ssec:cas}
+
+Many of our algorithms need to claim a resource concurrently without locks. The standard hardware primitive is \ppterm{Compare-and-Swap} (CAS).
+
+\begin{ppprogram}{The CAS primitive (atomic semantics)}{prog:cas}
+\begin{lstlisting}[language=C]
+/* Executes atomically: read, compare, conditional write. */
+bool CAS(int *addr, int expected, int new_val) {
+    if (*addr == expected) {
+        *addr = new_val;
+        return true;     /* we won the race */
+    }
+    return false;        /* someone else got there first */
+}
+\end{lstlisting}
+\end{ppprogram}
+
+The instruction is one indivisible step at the hardware level. No other processor can observe the address mid-update. We use \ppinline{CAS} to mark a vertex as visited atomically: only one processor's CAS succeeds, all others fail and skip.
+
+\begin{ppnote}
+CAS is the basis of every lock-free data structure. Concurrent stacks, queues, hash maps, Union-Find with path compression - all are built on CAS. We will see two uses in this lecture: claiming a vertex in Work Pool DFS, and updating parent pointers in parallel Union-Find.
+\end{ppnote}
+
+\paragraph{What We Just Learned}
+PRAM is the lock-step shared-memory model. CRCW with arbitrary-winner gives us a permissive arena where idempotent writes are safe. Work is total operations; span is the critical-path length. Brent's theorem ties them together: $T_p = O(W/p + S)$. CAS is the atomic primitive that lets us coordinate without locks.
+
+\paragraph{Before You Move On}
+Suppose two processors simultaneously execute \ppinline{CAS(addr, 0, 1)} and \ppinline{CAS(addr, 0, 2)}, and \ppinline{*addr} is initially $0$. What are the possible outcomes? Notice there are exactly two: either $1$ or $2$ ends up there, and the loser knows it lost. This is what ``atomic'' buys us.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Sequential DFS: The Baseline}
+\label{sec:sequential-dfs}
+
+We need a clean baseline before we attack the parallel version. Sequential DFS is short and elegant. The trick is in what it produces.
+
+\subsection{The Algorithm}
+\label{ssec:seq-dfs-algo}
+
+\begin{ppprogram}{Sequential DFS}{prog:seq-dfs}
+\begin{lstlisting}[language=C]
+/* Inputs: graph G = (V, E), source s.
+   Outputs: parent[], dfs_num[], size[]. */
+int counter = 0;
+
+void DFS(vertex u) {
+    visited[u] = true;
+    dfs_num[u] = counter++;
+    for each neighbour v of u in adjacency-list order:
+        if (!visited[v]) {
+            parent[v] = u;
+            DFS(v);
+        }
+    size[u] = counter - dfs_num[u];   /* subtree size */
+}
+
+DFS(s);
+\end{lstlisting}
+\end{ppprogram}
+
+The structure is a single recursion. Every vertex gets a \ppterm{DFS number} (its position in the pre-order traversal) and every non-root vertex gets a parent. The \ppterm{DFS tree} is the set of edges $(u, v)$ where \ppinline{parent[v] = u}.
+
+\subsection{The Four Edge Types}
+\label{ssec:seq-dfs-edges}
+
+Every edge in the original graph falls into one of four categories with respect to the DFS tree. The classification is determined by the DFS numbers and subtree sizes.
+
+\begin{itemize}
+  \item \ppterm{Tree edge}: the edge $(u, v)$ used to first discover $v$ from $u$.
+  \item \ppterm{Back edge} $(u, v)$: $v$ is an ancestor of $u$ in the DFS tree. Equivalently, $\mathrm{dfs}[v] < \mathrm{dfs}[u]$ and $\mathrm{dfs}[u] \leq \mathrm{dfs}[v] + \mathrm{size}[v] - 1$.
+  \item \ppterm{Forward edge} $(u, v)$: $v$ is a descendant of $u$ in the DFS tree but not the immediate tree-edge child. Equivalently, $\mathrm{dfs}[u] < \mathrm{dfs}[v]$ and $\mathrm{dfs}[v] \leq \mathrm{dfs}[u] + \mathrm{size}[u] - 1$.
+  \item \ppterm{Cross edge}: everything else. The two endpoints are in different subtrees of the DFS tree.
+\end{itemize}
+
+The interval $[\mathrm{dfs}[v], \mathrm{dfs}[v] + \mathrm{size}[v] - 1]$ contains exactly the DFS numbers of all descendants of $v$ (including $v$ itself). This interval test will be central to Section~\ref{sec:tree-merging}, where we classify edges in $O(1)$ each, in parallel.
+
+\subsection{Complexity and the Sequential Bottleneck}
+\label{ssec:seq-dfs-bottleneck}
+
+Sequential DFS does $O(V + E)$ work: each vertex is visited once, each edge is examined once. We cannot do better than $V+E$ even theoretically; we have to look at every edge to classify it.
+
+The bottleneck for parallelisation is the recursion itself. The chain
+\[
+\text{visit}(s) \;\to\; \text{visit}(v_1) \;\to\; \text{visit}(v_2) \;\to\; \cdots
+\]
+is sequentially dependent: we cannot visit $v_2$ before $v_1$, because we do not yet know $v_1$ is the right next vertex. In a path graph $1 \to 2 \to 3 \to \cdots \to n$, this chain is the entire computation. A path graph is the worst case for parallel DFS, and there is no algorithm that can fix this.
+
+\paragraph{What We Just Learned}
+Sequential DFS produces a tree with DFS numbers, parent pointers, and subtree sizes. Edges classify into tree, back, forward, and cross by interval comparisons. Total work is $O(V+E)$. The sequential dependency is the visit chain along the deepest path; on a path graph it is unbeatable.
+
+\paragraph{Before You Move On}
+Convince yourself that the interval $[\mathrm{dfs}[v], \mathrm{dfs}[v] + \mathrm{size}[v] - 1]$ really does contain exactly $v$'s descendants. Hint: in pre-order, when we enter $v$, the counter is $\mathrm{dfs}[v]$; when we leave $v$, the counter has advanced by exactly $\mathrm{size}[v]$.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Why Parallel DFS Is Hard}
+\label{sec:why-hard}
+
+% \textit{(Ref to slide~2)}
+
+Now the lecture proper begins. The first thing to emphasise in this lecture is that ``parallel DFS'' is not one problem - it is three problems of increasing difficulty.
+
+\begin{enumerate}
+  \item Parallel graph traversal: visit every vertex; ordering does not matter. \emph{Easy}, embarrassingly parallel.
+  \item Constructing a valid DFS tree: produce parent pointers, DFS numbers, and edge classifications consistent with \emph{some} DFS run. \emph{Hard}, but tractable - this is what the rest of the lecture builds.
+  \item Constructing a specific DFS order, e.g.\ ``smallest neighbour first.'' \emph{Even harder}; essentially sequential.
+\end{enumerate}
+
+The fundamental obstruction: depth exploration creates long sequential chains. To go deep, you must already be deep. Each step depends on the previous step having completed.
+
+\subsection{The Naive Attempt}
+\label{ssec:naive}
+
+% \textit{(Ref to slide~2)}
+
+The naive idea is exactly the one your first instinct will offer: ``just explore all neighbours simultaneously.'' Consider the lecture's small example tree:
+\[
+A \to \{B, C\}, \qquad B \to \{D, E\}.
+\]
+
+A sequential DFS visits $A$, then plunges into $B$'s subtree fully ($B$, $D$, $E$), then comes back up and visits $C$. The DFS numbers are $A{=}0$, $B{=}1$, $D{=}2$, $E{=}3$, $C{=}4$.
+
+A naive parallel attempt explores $B$ and $C$ at the same time, level by level. Now $B$ and $C$ both get visited in round $1$, then $D$ and $E$ in round $2$. The discovery order is $A$, $B$, $C$, $D$, $E$. That is a Breadth-First-Search-like pattern, not depth-first. The discovery pattern is no longer depth-first; it is just parallel traversal.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-1.png}
+    \label{fig:naive-parallel-dfs}
+\end{figure}
+
+\subsection{A Concrete Counterexample}
+\label{ssec:naive-counter}
+
+Take a path graph $1 \to 2 \to 3 \to 4 \to 5$. Sequential DFS gives the order $1, 2, 3, 4, 5$ - one long chain, every node is the ancestor of the next.
+
+What does a naive parallel DFS do? In round $1$, processor $1$ at vertex $1$ explores neighbours - just vertex $2$ - and visits it. In round $2$, vertex $2$'s neighbours are explored - vertex $3$ is visited. And so on. We get a chain anyway. There is literally nothing to parallelise here. The path graph is the worst-case witness: \emph{any} algorithm that produces a strict DFS tree on a path graph is sequential, because the tree itself is a path of dependencies.
+
+This is the honest news: the depth-first property is fundamentally serial along the longest path. The best we can do is parallelise everything that is \emph{not} on the longest path. That is exactly what divide-and-conquer parallel DFS does.
+
+\paragraph{What We Just Learned}
+Three difficulty levels: parallel traversal (easy), valid DFS tree (hard), specific DFS order (essentially sequential). The naive ``explore all neighbours at once'' breaks DFS into BFS. On a path graph, no parallel DFS can beat sequential, because the tree is the chain.
+
+\paragraph{Before You Move On}
+Pick a graph in your head and convince yourself: if the longest path in the DFS tree has $L$ vertices, the span of any parallel DFS is at least $\Omega(L)$ in the worst case. Why? Because each consecutive pair of vertices on that path is a hard sequential dependency.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Approach 1: Work Pool Parallel Search}
+\label{sec:work-pool}
+
+% \textit{(Ref to slide~3)}
+
+The first approach we will study is the simplest. It does not produce a strict DFS tree - it produces a depth-biased spanning tree that is ``close enough'' for many applications. Think of it as an honest first attempt that captures the spirit of DFS without the formal guarantees.
+
+\subsection{The Shared Bag Model}
+\label{ssec:shared-bag}
+
+We maintain a shared concurrent stack (or ``bag'') of frontier vertices: vertices that have been discovered but whose neighbours have not yet been processed. Initialise with the source. Then $p$ processors repeatedly pull work off the bag and expand it.
+
+\begin{ppprogram}{Work Pool Parallel Search}{prog:workpool}
+\begin{lstlisting}[language=C]
+/* Shared concurrent stack 'bag', initially {source}. */
+/* visited[] initialised to false. */
+/* Each of p processors runs this loop. */
+
+while (!bag.empty()) {
+    vertex u = bag.pop();           /* atomic dequeue */
+    if (u == NULL) continue;        /* lost the race, retry */
+    for each neighbour v of u:
+        if (!visited[v]) {
+            /* Try to claim v atomically. */
+            if (CAS(&visited[v], false, true)) {
+                parent[v] = u;       /* I won; v is mine */
+                bag.push(v);
+            }
+            /* CAS failure: another processor claimed v; skip. */
+        }
+    }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+The CAS on \ppinline{visited[v]} is the heart of correctness. Even if 17 processors look at $v$ in the same round, exactly one CAS succeeds. The winner sets \ppinline{parent[v]} and pushes $v$ to the bag; the losers see CAS failure and move on without doing anything. Every vertex is visited exactly once, and \ppinline{parent[v]} is set exactly once.
+
+\subsection{Why Stack and Not Queue?}
+\label{ssec:why-stack}
+
+If we used a FIFO queue instead of a LIFO stack, the algorithm would be parallel BFS. Because we use a stack, processors that just pushed a deep vertex will tend to pop it back almost immediately, mimicking the sequential ``plunge to the bottom'' behaviour of DFS. This is the source of the \ppterm{depth-bias}.
+
+But ``bias'' is the operative word. There is no guarantee. With several processors and a wide graph, processors race; the resulting tree depends on scheduling. We get \emph{a} spanning tree, not \emph{the} sequential DFS tree.
+
+\subsection{What This Does and Does Not Guarantee}
+\label{ssec:wp-guarantees}
+
+\begin{ppkey}
+Work Pool guarantees: every vertex visited exactly once; the result is a spanning tree of the connected component reachable from the source; depth-biased exploration in practice.
+
+Work Pool does \emph{not} guarantee: the same tree as sequential DFS; correct DFS-number-based edge classification (back/forward/cross); the parent assignment a sequential DFS would make.
+\end{ppkey}
+
+\subsection{A Concrete Race Example}
+\label{ssec:wp-race}
+
+Consider the graph with edges $A{\to}B$, $A{\to}C$, $B{\to}D$, $C{\to}D$. A sequential DFS from $A$, exploring $B$ before $C$, gives parent pointers $\mathrm{parent}[B]=A$, $\mathrm{parent}[D]=B$, $\mathrm{parent}[C]=A$. Subtree of $B$ contains $\{B, D\}$.
+
+Now run Work Pool with 2 processors. Processor $P_1$ pops $A$, pushes $B$ and $C$. Processor $P_1$ then pops $C$ (top of stack), $P_2$ pops $B$ at the same time. Both look at $D$. Whichever's CAS lands first becomes $D$'s parent. If $P_1$ wins, $\mathrm{parent}[D]=C$, which is a valid spanning tree but \emph{not} the sequential DFS tree. The race is the algorithm; reproducibility is gone.
+
+\subsection{Complexity}
+\label{ssec:wp-complexity}
+
+Work is $O(V + E)$ across all processors (every edge is examined once, possibly with a failed CAS). Span depends on the graph: if the diameter is $D$, the span is $O(D \cdot \log n)$ where $\log n$ comes from contention on the bag. On low-diameter graphs (small-world social networks, $D = O(\log n)$), this is excellent: span $O(\log^2 n)$. On a path graph ($D = n$), we are back to sequential.
+
+\paragraph{What We Just Learned}
+Work Pool maintains a shared stack. Processors pop, expand, and push. CAS on \ppinline{visited[v]} prevents double-claims. The result is a depth-biased spanning tree, not a strict DFS tree. Span scales with graph diameter.
+
+\paragraph{Before You Move On}
+Suppose you replace the stack with a deque, and each processor pops from the bottom and pushes to the top. Would you get more or less depth bias? Why?
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Approach 2: Divide and Conquer Parallel DFS}
+\label{sec:dnc-overview}
+
+% \textit{(Ref to slides~4, 12, 16, 17, 18, 19, 20)}
+
+Work Pool is fast and approximate. We now build the algorithm that gives us a \emph{valid} DFS tree, not just a depth-biased spanning tree. The strategy is divide and conquer, and it is one of the most beautiful constructions in parallel graph algorithms.
+
+\subsection{The Highway Mental Model}
+\label{ssec:highway}
+
+Here is the analogy that unlocks the algorithm. Think of a highway running through a country, with exit ramps to small cities along its length. The highway is the \emph{spine} - one long path through the graph. The cities are \emph{components} hanging off the spine, attached at specific exit ramps. Cars travel the highway sequentially (we cannot avoid that). But at each exit ramp, an independent team can explore its city in parallel with all the other teams exploring their cities.
+
+The key structural fact is: components hanging off the spine are \emph{disjoint}. If they shared a vertex, they would be one component. If they shared an edge, the edge would also be in the spine or in one of the components. So the recursive sub-problems are independent, and that independence is the parallelism.
+
+\subsection{The Five High-Level Steps}
+\label{ssec:five-steps}
+
+% \textit{(Ref to slide~4)}
+
+\begin{enumerate}
+  \item Identify a path that acts as the spine of the DFS tree.
+  \item Find connected components hanging off the path.
+  \item Assign each component to its attachment vertex on the spine.
+  \item Recursively compute DFS trees of the components in parallel.
+  \item Merge the recursive trees into one global DFS tree.
+\end{enumerate}
+
+Each step is itself a non-trivial parallel sub-routine. Step~1 alone takes us through parallel Kruskal's, parallel Union-Find with pointer jumping, Euler Tour construction, and parallel list ranking. The next several subsections walk through each step in turn, with the running example carried throughout.
+
+\subsection{Tool: Sequential Union-Find}
+\label{ssec:seq-uf}
+
+We need a quick refresher on the data structure that powers everything below. The \ppterm{Union-Find} (or Disjoint Set Union) maintains a forest where each tree represents one component. Two operations:
+
+\begin{ppprogram}{Sequential Union-Find with path compression and union by rank}{prog:seq-uf}
+\begin{lstlisting}[language=C]
+int parent[N], rank[N];
+
+void make_set(int u) { parent[u] = u; rank[u] = 0; }
+
+int Find(int u) {
+    if (parent[u] != u)
+        parent[u] = Find(parent[u]);   /* path compression */
+    return parent[u];
+}
+
+void Union(int u, int v) {
+    int ru = Find(u), rv = Find(v);
+    if (ru == rv) return;              /* same component */
+    if (rank[ru] < rank[rv]) parent[ru] = rv;
+    else if (rank[ru] > rank[rv]) parent[rv] = ru;
+    else { parent[rv] = ru; rank[ru]++; }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+With path compression and union by rank, the amortised cost per operation is $O(\alpha(n))$ where $\alpha$ is the inverse Ackermann function - effectively constant. The key invariant: $\ppinline{Find}(u) = \ppinline{Find}(v)$ if and only if $u$ and $v$ are in the same component.
+
+\subsection{Step 1a: Parallel Kruskal's for the Spanning Tree}
+\label{ssec:par-kruskal}
+
+% \textit{(Ref to slides~5-11)}
+
+\subsubsection{Why Kruskal and Not Prim}
+\label{sssec:why-kruskal}
+
+Sequential Kruskal: sort all edges by weight, add the cheapest edge that does not form a cycle, repeat. Each edge's decision is independent - we just consult Union-Find to check for a cycle. Edges can be considered in many orders without affecting the result, as long as we respect weight order.
+
+Sequential Prim: grow one tree from a source, always adding the cheapest edge connecting the tree to a non-tree vertex. Each step depends on the current tree state. There is no way to ``do step $k+1$ before step $k$'' because step $k+1$'s answer depends on step $k$'s tree.
+
+This is why Kruskal parallelises naturally and Prim does not. Kruskal's edge choices are independent (modulo cycle checks); Prim's are not.
+
+The classical algorithm that makes Kruskal's parallelism explicit is \ppterm{Bor\r{u}vka's algorithm} (1926, the oldest MST algorithm). In each round, every component independently picks its cheapest outgoing edge. All these picks happen at once. Selected edges are merged. Repeat. We will use Bor\r{u}vka rounds throughout.
+
+\subsubsection{Parallel Sort}
+\label{sssec:par-sort}
+
+% \textit{(Ref to slide~6)}
+
+Before any Bor\r{u}vka round, we sort the edges by weight. Parallel merge sort does this naturally:
+
+\begin{itemize}
+  \item Split $E$ edges into $p$ chunks of size $E/p$ each.
+  \item Each processor sorts its chunk locally in $O((E/p) \log(E/p))$ time.
+  \item Merge the $p$ sorted chunks pairwise, in $O(\log p)$ rounds.
+\end{itemize}
+
+The lecture's worked example: the array $[38, 27, 43, 3, 9, 82, 10, 19]$ is split into two halves. Thread $T_1$ sorts $[38, 27, 43, 3]$ to $[3, 27, 38, 43]$. Thread $T_2$ sorts $[9, 82, 10, 19]$ to $[9, 10, 19, 82]$. Then we merge.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-2.png}
+    \label{fig:parallel-merge-sort}
+\end{figure}
+
+\paragraph{Parallel merge of two sorted arrays.} The merge itself parallelises. Given sorted arrays $A$ and $B$:
+
+\begin{enumerate}
+  \item Pick the median of the larger array, say $A[\mathrm{mid}]$.
+  \item Binary search in $B$ for the position $k$ where $A[\mathrm{mid}]$ would be inserted.
+  \item Now we have four segments: $A[0..\mathrm{mid}-1]$, $A[\mathrm{mid}..|A|-1]$, $B[0..k-1]$, $B[k..|B|-1]$.
+  \item Processor $1$ recursively merges $A[0..\mathrm{mid}-1]$ with $B[0..k-1]$. Processor $2$ merges $A[\mathrm{mid}..]$ with $B[k..]$ concurrently.
+\end{enumerate}
+
+The key claim: after splitting at $A[\mathrm{mid}]$ and the corresponding $B[k]$, every element of the left halves is $\leq$ every element of the right halves (because both $A$ and $B$ are sorted, and binary search picks $k$ exactly so $B[k-1] \leq A[\mathrm{mid}] \leq B[k]$).
+
+\paragraph{Complexity.} Local sort is $O((E/p)\log(E/p))$. The parallel merge has work $O(E)$ and span $O(\log^2 E)$ - $\log E$ levels of recursion, each spending $O(\log E)$ on a binary search. The whole parallel merge sort has work $O(E \log E)$ and span $O(\log^2 E)$.
+
+\subsubsection{Bor\r{u}vka Rounds}
+\label{sssec:boruvka}
+
+% \textit{(Ref to slides~7-9)}
+
+In 1926, Otakar Bor\r{u}vka was working on the practical problem of laying out an electrical network in Moravia. His insight: every component should simultaneously pick its cheapest outgoing edge. Two components might pick the same edge, but that is fine. After de-duplication, we contract along the picked edges.
+
+\begin{ppkey}
+Each Bor\r{u}vka round at least halves the number of components. Proof: with $k$ components, each picks one outgoing edge, connecting it to exactly one other component. These pairs merge into super-components, so we have at most $k/2$ components after the round. Hence $O(\log n)$ rounds suffice.
+\end{ppkey}
+
+\paragraph{The lecture's running example.} The graph from Ref to slide~5 has six nodes $A, B, C, D, E, F$ with edges:
+\[
+(A,C){=}2,\ (A,B){=}4,\ (B,C){=}5,\ (B,E){=}3,\ (B,D){=}6,\ (C,D){=}8,\ (C,E){=}10,\ (D,F){=}7,\ (E,F){=}9.
+\]
+
+Round 1: each of the six components (each a single node) picks its minimum outgoing edge. This is one processor per component, in parallel.
+
+% \begin{table}
+% \centering
+% \small
+% \begin{tabular}{cccc}
+% \toprule
+% \textbf{Processor} & \textbf{Component} & \textbf{All incident edges (sorted by $w$)} & \textbf{Min outgoing edge} \\
+% \midrule
+% $P_1$ & A & $(A,C)\ w{=}2$,\ $(A,B)\ w{=}4$ & $\checkmark$ $(A,C)\ w{=}2$ \\
+% $P_2$ & B & $(B,E)\ w{=}3$,\ $(A,B)\ w{=}4$,\ $(B,C)\ w{=}5$,\ $(B,D)\ w{=}6$ & $\checkmark$ $(B,E)\ w{=}3$ \\
+% $P_3$ & C & $(A,C)\ w{=}2$,\ $(B,C)\ w{=}5$,\ $(C,D)\ w{=}8$,\ $(C,E)\ w{=}10$ & $\checkmark$ $(A,C)\ w{=}2$ \\
+% $P_4$ & D & $(B,D)\ w{=}6$,\ $(D,F)\ w{=}7$,\ $(C,D)\ w{=}8$ & $\checkmark$ $(B,D)\ w{=}6$ \\
+% $P_5$ & E & $(B,E)\ w{=}3$,\ $(E,F)\ w{=}9$,\ $(C,E)\ w{=}10$ & $\checkmark$ $(B,E)\ w{=}3$ \\
+% $P_6$ & F & $(D,F)\ w{=}7$,\ $(E,F)\ w{=}9$ & $\checkmark$ $(D,F)\ w{=}7$ \\
+% \bottomrule
+% \end{tabular}
+% \caption{Bor\r{u}vka Round 1 selections from Ref to slide~8.}
+% \end{table}
+
+\paragraph{Duplicates.} $P_1$ and $P_3$ both picked $(A,C)$. $P_2$ and $P_5$ both picked $(B,E)$. The collected list has six entries:
+\[
+(A,C){=}2\ \text{from } P_1,\ (B,E){=}3\ \text{from } P_2,\ (A,C){=}2\ \text{from } P_3\ \text{[dup]},
+\]
+\[
+(B,D){=}6\ \text{from } P_4,\ (B,E){=}3\ \text{from } P_5\ \text{[dup]},\ (D,F){=}7\ \text{from } P_6.
+\]
+
+\paragraph{Deduplication via parallel scan.} Sort the list by canonical form (smaller endpoint first, then by other endpoint). A parallel scan flags any entry equal to its predecessor as a duplicate. This is $O(\log n)$ parallel time. After deduplication: four edges $(A,C)$, $(B,E)$, $(B,D)$, $(D,F)$.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-3.png}
+    \label{fig:boruvka-round1}
+\end{figure}
+
+\subsubsection{Parallel Union-Find with Pointer Jumping}
+\label{sssec:par-uf}
+
+% \textit{(Ref to slide~10)}
+
+We have four de-duplicated edges to process: $(A,C)$, $(B,E)$, $(B,D)$, $(D,F)$. Each will produce a Union. Sequentially we would do them one at a time. In parallel, we want all four Unions simultaneously - and that creates two challenges.
+
+The first challenge: two Unions might race on the same parent pointer. Resolution: CAS, as discussed in Section~\ref{sec:pram}.
+
+The second challenge: after Union, the trees might be deep, and Find walks all the way to the root. With $p$ processors all calling Find concurrently, paths must be compressed quickly. The technique is \ppterm{pointer jumping}.
+
+\begin{ppprogram}{Pointer-jumping path compression}{prog:pointer-jump}
+\begin{lstlisting}[language=C]
+/* Run in parallel by all processors, for all v. */
+/* Repeat O(log n) times. */
+do {
+    /* All processors simultaneously execute: */
+    parent[v] = parent[parent[v]];
+} while (any parent[v] changed in this round);
+\end{lstlisting}
+\end{ppprogram}
+
+The trick: in one parallel round, every node halves its distance to the root. After $\log n$ rounds, every node points directly at the root. The forest is fully flattened.
+
+\paragraph{Round 1 result for our example.} After processing the four edges:
+
+\begin{itemize}
+  \item Edge $(A,C)$: A and C merge. Root $A$ (or $C$, depending on rank).
+  \item Edge $(B,E)$: B and E merge.
+  \item Edge $(B,D)$: B's component absorbs D, or vice versa.
+  \item Edge $(D,F)$: D's root (which is now B) absorbs F.
+\end{itemize}
+
+After pointer jumping, the result is two components: $\{A, C\}$ and $\{B, D, E, F\}$. In the second component, $B$ is the root (rank $1$), and $E$, $D$, $F$ all point directly to $B$. The compression is visible in $F$'s case: $F$'s parent was $D$, but pointer jumping made $F$ jump directly to $B$.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-4.png}
+    \label{fig:parallel-union-find}
+\end{figure}
+
+\subsubsection{Cross-Component Edge Detection}
+\label{sssec:cross-edge}
+
+% \textit{(Ref to slide~11)}
+
+We have two components after Round 1. We now need the cheapest edge that crosses between them - this will be Round 2's selection.
+
+\begin{itemize}
+  \item Each processor handles one edge $(u, v)$ from the original edge list.
+  \item Test in $O(1)$ whether $\ppinline{Find}(u) \neq \ppinline{Find}(v)$.
+  \item If so, this is a cross-component edge; record its weight.
+  \item Parallel min-reduction over recorded cross-component edges: $O(\log n)$ time.
+\end{itemize}
+
+For our example: edges connecting $\{A, C\}$ to $\{B, D, E, F\}$ are $(A,B){=}4$, $(B,C){=}5$, $(C,D){=}8$, $(C,E){=}10$. The minimum is $(A,B){=}4$. We add it to the spanning tree (labelled R2 for Round 2). Now everything is in one component, and the spanning tree is complete.
+
+The final spanning tree edges are:
+\[
+(A,C){=}2,\ (B,E){=}3,\ (A,B){=}4,\ (B,D){=}6,\ (D,F){=}7.
+\]
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-5.png}
+    \label{fig:cross-component}
+\end{figure}
+
+\subsubsection{Parallel Kruskal's: Total Complexity}
+\label{sssec:kruskal-complexity}
+
+\begin{itemize}
+  \item Parallel sort: work $O(E \log E)$, span $O(\log^2 E)$.
+  \item $O(\log n)$ Bor\r{u}vka rounds, each $O(E/p + \log p)$ in parallel.
+  \item Parallel Union-Find with pointer jumping: $O(\log n)$ amortised per operation.
+  \item Total: work $O(E \log E)$, span $O(\log^2 n)$.
+\end{itemize}
+
+\paragraph{What We Just Learned}
+Parallel Kruskal's = parallel merge sort + Bor\r{u}vka rounds + parallel Union-Find with pointer jumping. Each Bor\r{u}vka round halves component count, giving $O(\log n)$ rounds. Duplicate-edge selections are handled by a parallel scan. The whole construction runs in $O(\log^2 n)$ span.
+
+\paragraph{Before You Move On}
+We assumed all edge weights are distinct in our example. In general they need not be. How would you break ties consistently in parallel? Hint: lexicographic tie-breaking using vertex IDs.
+
+\subsection{Step 1b: Tool: Euler Tour and List Ranking}
+\label{ssec:euler-listrank}
+
+% \textit{(Ref to slides~13-15)}
+
+We have the spanning tree $S$. Now we need to find a long root-to-leaf path in $S$ to use as the spine. The technique is the \ppterm{Euler Tour} of a tree, paired with parallel list ranking via prefix sum. This is one of the most elegant tools in parallel algorithm design and worth understanding deeply.
+
+\subsubsection{What Is an Euler Tour of a Tree?}
+\label{sssec:euler-tour-def}
+
+This is not the Eulerian-path-of-a-graph from your discrete math class. It is a specific technique for converting tree problems into linear-array problems.
+
+Replace each undirected tree edge $(u, v)$ with two directed arcs: $u \to v$ and $v \to u$. The Euler Tour visits every arc exactly once and corresponds to the order a sequential DFS would traverse the tree. For a tree with $n$ nodes, there are $2(n-1)$ arcs.
+
+\begin{ppkey}
+The Euler Tour technique converts a tree (irregular, hard to parallelise) into a linear sequence of arcs (regular, ideal for parallel prefix sum). Many tree problems - finding the deepest leaf, computing subtree sums, finding the lowest common ancestor of two nodes - reduce to prefix-sum operations on the Euler Tour. This is the parallel-tree-DP trick.
+\end{ppkey}
+
+\subsubsection{Computing the Euler Tour in Parallel}
+\label{sssec:euler-tour-parallel}
+
+% \textit{(Ref to slide~13)}
+
+For each arc, we compute its \ppinline{next} pointer - the arc that follows it in DFS order. Two rules define \ppinline{next}:
+
+\paragraph{Rule 1.} $\mathtt{next}(u \to v) = v \to (\text{first child of } v)$. \\
+If $v$ is a leaf, $\mathtt{next}(u \to v) = v \to u$ (immediate return upward).
+
+\paragraph{Rule 2.} $\mathtt{next}(v \to u) = u \to (\text{next sibling of } v \text{ after } v)$. \\
+If $v$ was the last child of $u$, $\mathtt{next}(v \to u) = u \to \mathtt{parent}(u)$.
+
+\paragraph{Wrap-around.} The root has no parent, so the last return arc to the root closes the tour: $\mathtt{next}$ of the root's last return arc wraps to $\mathtt{NIL}$ (or to the first arc out of the root, if we are treating the tour as circular).
+
+The crucial parallel observation: given the tree, all $\mathtt{next}$ pointers can be computed in $O(1)$ per arc, simultaneously for all arcs. We get $2(n-1)$ linked nodes in $O(1)$ parallel time.
+
+\paragraph{Worked example on the running spanning tree.} The spanning tree from Section~\ref{sssec:cross-edge} has $A$ as root. $A$'s children: $B$ (via edge weight 4) and $C$ (via weight 2). $B$'s children: $E$ (weight 3) and $D$ (weight 6). $D$'s child: $F$ (weight 7). The order of children matters: we follow adjacency-list order, which we will take to be $B$ before $C$ for $A$, and $D$ before $E$ for $B$ (or $E$ before $D$, see Ref to slide~14). The lecture's Ref to slide~14 uses the order $B$ first for $A$, then $D$ first for $B$, then $E$ second for $B$, then $C$ second for $A$.
+
+The 10 arcs in tour order (Ref to slide~14):
+
+\begin{table}
+\centering
+\small
+\begin{tabular}{ccc}
+\toprule
+\textbf{Position} & \textbf{Arc} & \textbf{Direction} \\
+\midrule
+0 & $A \to B$ & $\downarrow$ down \\
+1 & $B \to D$ & $\downarrow$ down \\
+2 & $D \to F$ & $\downarrow$ down \\
+3 & $F \to D$ & $\uparrow$ up \\
+4 & $D \to B$ & $\uparrow$ up \\
+5 & $B \to E$ & $\downarrow$ down \\
+6 & $E \to B$ & $\uparrow$ up \\
+7 & $B \to A$ & $\uparrow$ up \\
+8 & $A \to C$ & $\downarrow$ down \\
+9 & $C \to A$ & $\uparrow$ up \\
+\bottomrule
+\end{tabular}
+\caption{Euler Tour arc sequence (Ref to slide~14).}
+\end{table}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-6.png}
+    \label{fig:euler-tour-arcs}
+\end{figure}
+
+\subsubsection{Parallel List Ranking via Prefix Sum}
+\label{sssec:list-ranking}
+
+% \textit{(Ref to slide~15)}
+
+Now we have a linked list of arcs with $\mathtt{next}$ pointers. We want the deepest leaf (longest root-to-leaf path) in the tree. The trick: assign each ``down'' arc the weight of its edge, and each ``up'' arc weight $0$. Then a prefix sum along the tour gives, at each position, the cumulative depth from the root \emph{up to that point along the tour}. The maximum prefix value is the depth of the deepest leaf.
+
+\paragraph{Pointer jumping for list ranking.} We have a linked list of length $\ell$. We want every node's prefix sum. The classical pointer-jumping algorithm:
+
+\begin{ppprogram}{Parallel list ranking (pointer jumping)}{prog:list-rank}
+\begin{lstlisting}[language=C]
+/* Each arc i has weight[i] (initial) and nxt[i]. */
+/* We want acc[i] = sum of weights from start of list to i. */
+acc[i] = weight[i];      /* initial */
+
+repeat O(log n) times in parallel:
+    for each arc i in parallel:
+        if (nxt[i] != NIL) {
+            acc[i] = acc[i] + acc[nxt[i]];
+            nxt[i] = nxt[nxt[i]];
+        }
+\end{lstlisting}
+\end{ppprogram}
+
+After $O(\log n)$ rounds of pointer jumping, every arc's $\mathtt{acc}$ field holds its prefix sum. Total work $O(n \log n)$, span $O(\log n)$. There is a more sophisticated $O(n)$-work version (Cole-Vishkin), but the pointer-jumping version is what the lecture uses and what we will analyse.
+
+\paragraph{Worked example from Ref to slide~15.} Initial values for our 10 arcs (down arcs get edge weights, up arcs get $0$):
+
+% \begin{table}
+% \centering
+% \small
+% \begin{tabular}{lccccccccccc}
+% \toprule
+% & Pos 0 & Pos 1 & Pos 2 & Pos 3 & Pos 4 & Pos 5 & Pos 6 & Pos 7 & Pos 8 & Pos 9 \\
+% & $A{\to}B$ & $B{\to}D$ & $D{\to}F$ & $F{\to}D$ & $D{\to}B$ & $B{\to}E$ & $E{\to}B$ & $B{\to}A$ & $A{\to}C$ & $C{\to}A$ \\
+% \midrule
+% acc (init) & 4 & 6 & 7 & 0 & 0 & 3 & 0 & 0 & 2 & 0 \\
+% nxt        & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 & 9 & NIL \\
+% \bottomrule
+% \end{tabular}
+% \caption{Initial list-ranking state from Ref to slide~15.}
+% \end{table}
+
+% After the pointer-jumping rounds (Ref to slide~15 final values):
+
+% \begin{table}
+% \centering
+% \small
+% \begin{tabular}{lccccccccccc}
+% \toprule
+% & Pos 0 & Pos 1 & Pos 2 & Pos 3 & Pos 4 & Pos 5 & Pos 6 & Pos 7 & Pos 8 & Pos 9 \\
+% \midrule
+% final acc & 4 & 10 & \textbf{17} & 17 & 17 & 20 & 20 & 20 & 22 & 22 \\
+% \bottomrule
+% \end{tabular}
+% \caption{Final list-ranking state after parallel prefix sum.}
+% \end{table}
+
+\paragraph{Reading the result.} The maximum value attained \emph{during a down arc} is $17$, at position $2$ ($D \to F$). This identifies $F$ as the deepest leaf, with root-to-$F$ path weight $4 + 6 + 7 = 17$. Reconstruct the path by following parents from $F$: $F \to D \to B \to A$. Read forward: spine $P = A \to B \to D \to F$.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-7.png}
+    \label{fig:list-ranking}
+\end{figure}
+
+\paragraph{Why this beats sequential.} Sequential list ranking is $O(n)$, parallel pointer jumping is $O(\log n)$ span with $O(n \log n)$ work. We trade a $\log n$ factor of total work for the parallel speedup. This is an acceptable trade because the span bound is what controls $T_p$ on many processors.
+
+\paragraph{What We Just Learned}
+Euler Tour converts a tree into a linear list of arcs. Down arcs carry edge weights; up arcs carry $0$. Parallel prefix sum via pointer jumping computes accumulated depth at every position in $O(\log n)$ span. The maximum value identifies the deepest leaf, and we read off the spine by following parents.
+
+\paragraph{Before You Move On}
+The Euler Tour technique applies to many tree problems. Suppose you wanted the \emph{lowest common ancestor} of two nodes $u$ and $v$. Hint: walk the tour between $u$'s arc and $v$'s arc and find the node with the minimum depth along the way. Convince yourself why this works.
+
+\subsection{Step 2: Finding Off-Spine Components}
+\label{ssec:off-spine}
+
+% \textit{(Ref to slides~12, 16, 17)}
+
+The spine is $P = A \to B \to D \to F$ at depths $0, 1, 2, 3$. We conceptually contract these vertices out of the graph and ask: what connected components remain?
+
+In our small example, the remaining off-spine vertices are $C$ and $E$. $C$'s only neighbour outside the spine is none ($C$ connects only to spine vertices $A$ and back to $B$ and $D$ via the original graph), so $C$ forms a singleton component. Similarly $E$.
+
+For a larger off-spine subgraph (chains of multiple non-spine vertices), we need to compute connected components in parallel. The technique is the same pointer jumping we used for Union-Find, applied to a different parent array.
+
+\subsubsection{The off\_parent Construction}
+\label{sssec:off-parent}
+
+For each non-spine vertex $v$, define:
+\[
+\mathtt{off\_parent}[v] =
+\begin{cases}
+\mathtt{parent}[v] & \text{if } \mathtt{parent}[v] \text{ is also off-spine}, \\
+v & \text{if } \mathtt{parent}[v] \text{ is on the spine ($v$ is a component root)}.
+\end{cases}
+\]
+
+Then run pointer jumping: each round, every processor simultaneously executes
+\[
+\mathtt{off\_parent}[v] \;\gets\; \mathtt{off\_parent}[\mathtt{off\_parent}[v]].
+\]
+
+After $O(\log n)$ rounds, every off-spine vertex's $\mathtt{off\_parent}$ points directly at its component root. Two off-spine vertices are in the same component iff they have the same $\mathtt{off\_parent}$.
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-8.png}
+    \label{fig:off-spine-components}
+\end{figure}
+
+\paragraph{What We Just Learned}
+Pointer jumping on the $\mathtt{off\_parent}$ array identifies off-spine connected components in $O(\log n)$ span. After convergence, two vertices share a component iff they share an $\mathtt{off\_parent}$. The component root is the vertex whose tree parent is on the spine.
+
+\paragraph{Before You Move On}
+Why do we use the spanning tree's parent pointers and not the original graph's adjacency? Because we need a tree structure to make $\mathtt{off\_parent}$ a function (one parent per vertex). The spanning tree gives us this for free.
+
+\subsection{Step 3: Assigning Components to Spine Vertices}
+\label{ssec:component-assign}
+
+% \textit{(Ref to slide~18)}
+
+A component might touch the spine at multiple vertices. Where do we attach it? The rule is simple: \emph{deepest spine vertex it touches}.
+
+\subsubsection{Why Deepest, Not Shallowest?}
+\label{sssec:why-deepest}
+
+This deserves an honest answer. Your first instinct might be ``attach to whichever spine vertex it first encounters when traversing from the root.'' That would mean the shallowest, and that would be wrong.
+
+Here is the issue. In a true sequential DFS, the spine is the path the algorithm took deepest. When the algorithm came back up and was about to leave spine vertex $s_k$, if $s_k$ has any unvisited neighbours in a hanging component $C_i$, the algorithm would dive into them \emph{before} returning further up. So the component appears as a subtree of $s_k$ - the deepest spine vertex from which the component is reachable. Attaching to a shallower spine vertex would produce DFS numbers that are inconsistent with any actual DFS run.
+
+\subsubsection{The Algorithm}
+\label{sssec:assign-algo}
+
+For each edge $(u, v_j)$ where $u \in C_i$ and $v_j \in P$ at spine depth $j$:
+\begin{itemize}
+  \item Compute $\max j$ over all such edges - the deepest spine vertex that $C_i$ touches.
+  \item Attach $C_i$ to $v_{\max j}$.
+\end{itemize}
+
+This is a parallel max-reduction over each component's spine-incident edges: $O(\log n)$ time.
+
+\paragraph{For our running example.}
+\begin{itemize}
+  \item $\mathtt{comp\_1} = \{C\}$ touches the spine at $A$ ($j{=}0$) only. Attach to $A$.
+  \item $\mathtt{comp\_2} = \{E\}$ touches the spine at $B$ ($j{=}1$) only. Attach to $B$.
+\end{itemize}
+
+In a denser example, $E$ might also touch $D$ ($j{=}2$); we would then attach $\mathtt{comp\_2}$ to $D$, not $B$.
+
+\subsection{Step 4: Recursive Parallel DFS}
+\label{ssec:recursive}
+
+% \textit{(Ref to slide~19)}
+
+Each component $C_i$ with attachment vertex $v_j$ is now an independent subgraph. We need a starting vertex inside $C_i$ - the \emph{component root} $r_i$ - and we recursively invoke $\mathtt{DFS}(C_i, r_i)$ on each component.
+
+Choosing $r_i$ deterministically: pick the first edge in the adjacency list of the spine vertex $v_j$ that leads into $C_i$, and let $r_i$ be the other endpoint. Equivalently, pick the smallest endpoint label for reproducibility. The tree edge $v_j \to r_i$ becomes the attachment edge in the merged DFS tree.
+
+\paragraph{Independence is the parallelism.} Different components share no vertices and no edges. Their recursive DFS calls cannot interact. So all components can be processed by separate processor groups in parallel.
+
+\paragraph{Base cases.}
+\begin{itemize}
+  \item $|C_i| = 1$: a singleton. Local DFS tree is trivial (one node). DFS number $0$, subtree size $1$.
+  \item $|C_i| = 0$: a spine vertex with no off-spine neighbours. Skip.
+\end{itemize}
+
+\paragraph{Recursion depth.} The recursion bottoms out when components are singletons. In the best case (balanced graph), the spine has $O(\sqrt{n})$ vertices and each component has $O(\sqrt{n})$ vertices, giving $O(\log n)$ recursion levels. In the worst case (path graph), the spine has $n$ vertices and components are empty: no recursion at all, but no parallelism either.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Parallel Tree Merging}
+\label{sec:tree-merging}
+
+% \textit{(Ref to slides~20-25)}
+
+We have the spine and the recursive DFS trees. Now we merge them into one global DFS tree. This sounds easy - ``just stitch the trees together'' - but getting the global DFS numbers and edge classifications right is where the real work happens.
+
+\subsection{The Three Merging Invariants}
+\label{ssec:invariants}
+
+% \textit{(Ref to slide~21)}
+
+A correct merge must satisfy three invariants. Each one reflects a structural property of any DFS tree.
+
+\begin{itemize}
+  \item \textbf{I1 (Attachment edges are tree edges).} For every component $C_i$ attached to spine vertex $s$ with component root $r_i$, the edge $(s, r_i)$ becomes a tree edge in the merged DFS tree. This is non-negotiable: it is how the component connects to the rest of the tree.
+  \item \textbf{I2 (Pre-order numbering).} Spine node $s$ receives a DFS number strictly less than every node in its hanging component $C_i$. Within $C_i$, the recursive DFS numbering provides the relative order. Globally, we offset $C_i$'s local numbers by the right base.
+  \item \textbf{I3 (Edge classification by intervals).} Non-tree crossing edges are classified as back-edges or forward-edges or cross-edges by comparing DFS-number intervals using the formulas from Section~\ref{sec:sequential-dfs}.
+\end{itemize}
+
+\subsection{Computing Global DFS Numbers}
+\label{ssec:global-dfs}
+
+% \textit{(Ref to slides~22-24)}
+
+After the recursive DFS calls, we have the data laid out as follows.
+
+\paragraph{Spine $P$: path $A \to B \to D \to F$.}
+\begin{table}
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Node} & \textbf{spine\_pos} & \textbf{local DFS\#} \\
+\midrule
+A & 0 (root) & 0 \\
+B & 1 & 1 \\
+D & 2 & 2 \\
+F & 3 (leaf) & 3 \\
+\bottomrule
+\end{tabular}
+\caption{Spine table after recursion.}
+\end{table}
+
+\paragraph{$T_1$ - DFS tree of $\mathtt{comp\_1} = \{C\}$.}
+\begin{table}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Node} & \textbf{parent in $T_1$} & \textbf{local DFS\#} & \textbf{subtree size} \\
+\midrule
+C & - (root of $T_1$) & 0 & 1 \\
+\bottomrule
+\end{tabular}
+\caption{$T_1$ after recursion.}
+\end{table}
+
+\paragraph{$T_2$ - DFS tree of $\mathtt{comp\_2} = \{E\}$.}
+\begin{table}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Node} & \textbf{parent in $T_2$} & \textbf{local DFS\#} & \textbf{subtree size} \\
+\midrule
+E & - (root of $T_2$) & 0 & 1 \\
+\bottomrule
+\end{tabular}
+\caption{$T_2$ after recursion.}
+\end{table}
+
+\paragraph{The global DFS number formula.} For spine node $s_k$ at spine position $k$:
+\[
+\mathtt{dfs}[s_k] \;=\; k \;+\; \sum_{j < k} \mathtt{block\_size}[s_j],
+\]
+where $\mathtt{block\_size}[s_j]$ is the size of the component hanging off $s_j$ (or $0$ if no component hangs there).
+
+This is a parallel prefix sum on an interleaved sequence of spine contributions and block contributions. Build the sequence:
+\[
+\text{spine}(A), \text{block}(A), \text{spine}(B), \text{block}(B), \text{spine}(D), \text{block}(D), \text{spine}(F), \text{block}(F).
+\]
+
+For our example:
+
+\text{spine contrib} = 1,
+\newline
+\text{block sizes: block}(A){=}1, 
+\newline
+\text{block}(B){=}1, 
+\newline
+\text{block}(D){=}0, 
+\newline
+\text{block}(F){=}0.
+
+
+\paragraph{The contribution array.}
+\[
+[\,1,\ 1,\ 1,\ 1,\ 1,\ 0,\ 1,\ 0\,]
+\]
+
+\paragraph{After exclusive parallel prefix sum.}
+\[
+[\,0,\ 1,\ 2,\ 3,\ 4,\ 5,\ 5,\ 6\,]
+\]
+
+\paragraph{Reading off final DFS numbers.}
+\begin{itemize}
+  \item Position 0 (spine $A$): global DFS\# $= 0$.
+  \item Position 1 (block of $A = \{C\}$): $C$'s global DFS\# $= 1$.
+  \item Position 2 (spine $B$): global DFS\# $= 2$.
+  \item Position 3 (block of $B = \{E\}$): $E$'s global DFS\# $= 3$.
+  \item Position 4 (spine $D$): global DFS\# $= 4$.
+  \item Position 5 (block of $D$): empty.
+  \item Position 6 (spine $F$): global DFS\# $= 5$.
+  \item Position 7 (block of $F$): empty.
+\end{itemize}
+
+\begin{table}
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Node} & A & C & B & E & D & F \\
+\midrule
+\textbf{Global DFS\#} & 0 & 1 & 2 & 3 & 4 & 5 \\
+\bottomrule
+\end{tabular}
+\caption{Final DFS pre-order sequence.}
+\end{table}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{Figure/image27-9.png}
+    \label{fig:contribution-array}
+\end{figure}
+
+\paragraph{Complexity.} Parallel prefix sum on an array of $O(n)$ elements has work $O(n)$ and span $O(\log n)$. We get all global DFS numbers in $O(\log n)$ parallel time.
+
+\subsection{Edge Classification}
+\label{ssec:edge-classify}
+
+% \textit{(Ref to slide~25)}
+
+With global DFS numbers and subtree sizes computed, every non-tree edge $(u, v)$ in the original graph can be classified in $O(1)$, independently and in parallel.
+
+\begin{itemize}
+  \item \textbf{Forward edge}: $\mathtt{dfs}[u] < \mathtt{dfs}[v]$ AND $\mathtt{dfs}[v] \leq \mathtt{dfs}[u] + \mathtt{size}[u] - 1$. (Then $v$ is a descendant of $u$ but not the immediate tree-edge child.)
+  \item \textbf{Back edge}: $\mathtt{dfs}[v] < \mathtt{dfs}[u]$ AND $\mathtt{dfs}[u] \leq \mathtt{dfs}[v] + \mathtt{size}[v] - 1$. ($u$ is a descendant of $v$.)
+  \item \textbf{Cross edge}: neither of the above.
+\end{itemize}
+
+The interval $[\mathtt{dfs}[v], \mathtt{dfs}[v] + \mathtt{size}[v] - 1]$ contains exactly the DFS numbers of $v$'s subtree. This is the property that makes the test work, and it was established by the pre-order numbering in Section~\ref{ssec:global-dfs}.
+
+All edges classified in parallel: $O(1)$ per edge, $O(E/p)$ time with $p$ processors. This is the cheapest step in the entire algorithm.
+
+\paragraph{What We Just Learned}
+Global DFS numbers come from a parallel prefix sum on the interleaved spine-and-block contribution array. Edge classification is $O(1)$ per edge given DFS numbers and subtree sizes. The three invariants (attachment as tree edge, pre-order numbering, interval-based classification) characterise a valid DFS tree.
+
+\paragraph{Before You Move On}
+Suppose component $C_i$ has size 5 and is attached to spine vertex $s_k$ with global DFS\# $g$. What is the global DFS\# of $C_i$'s root? What about $C_i$'s deepest leaf? Hint: $g+1$ for the root, $g+5$ for the leaf if the leaf has the largest local DFS\#.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Complexity Summary}
+\label{sec:complexity}
+
+We can now tabulate the cost of every step.
+
+\begin{table}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Step} & \textbf{Work} & \textbf{Span} & \textbf{Reference} \\
+\midrule
+Parallel merge sort           & $O(E \log E)$       & $O(\log^2 E)$        & \S\ref{sssec:par-sort} \\
+Bor\r{u}vka rounds            & $O(E \log n)$       & $O(\log^2 n)$        & \S\ref{sssec:boruvka} \\
+Parallel Union-Find           & $O(E\,\alpha(n))$   & $O(\log n)$          & \S\ref{sssec:par-uf} \\
+Cross-edge detection          & $O(E)$              & $O(\log n)$          & \S\ref{sssec:cross-edge} \\
+Euler Tour construction       & $O(n)$              & $O(1)$               & \S\ref{ssec:euler-listrank} \\
+Parallel list ranking         & $O(n \log n)$       & $O(\log n)$          & \S\ref{sssec:list-ranking} \\
+Off-spine components          & $O(n)$              & $O(\log n)$          & \S\ref{ssec:off-spine} \\
+Component assignment          & $O(E)$              & $O(\log n)$          & \S\ref{ssec:component-assign} \\
+Recursive DFS (each level)    & $O(V+E)$            & $O(\log^3 n)$        & \S\ref{ssec:recursive} \\
+Global DFS numbering          & $O(n)$              & $O(\log n)$          & \S\ref{ssec:global-dfs} \\
+Edge classification           & $O(E)$              & $O(1)$               & \S\ref{ssec:edge-classify} \\
+\midrule
+\textbf{Full D\&C Parallel DFS} & $O((V+E)\log n)$ & $O(\log^3 n)$        & - \\
+\bottomrule
+\end{tabular}
+\caption{Cost of every step in the divide-and-conquer parallel DFS algorithm.}
+\end{table}
+
+\paragraph{Brent's theorem applied.} On $p$ processors, total time is
+\[
+T_p = O\!\left(\frac{(V+E)\log n}{p} + \log^3 n\right).
+\]
+The $\log^3 n$ floor is unavoidable - it comes from the spans of the sub-routines stacked together. Increasing $p$ helps only until the work-divided term equals the span, which happens at
+\[
+p^* \;=\; \Theta\!\left(\frac{(V+E)\log n}{\log^3 n}\right) \;=\; \Theta\!\left(\frac{V+E}{\log^2 n}\right).
+\]
+
+Past $p^*$, more processors give diminishing returns. For a graph with $E = 10^9$ edges and $\log n \approx 30$, $p^* \approx 10^9 / 900 \approx 10^6$. We can use a million processors profitably; past that, span dominates.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Honest Limitations and What We Sacrificed}
+\label{sec:limitations}
+
+The algorithm we built is a \emph{valid} parallel DFS, but it is not free of compromises. Honesty about what we gave up makes us better engineers, so let us name the sacrifices directly.
+
+\subsection{We Do Not Reproduce Sequential DFS}
+\label{ssec:not-sequential}
+
+The spine selection (deepest leaf in the spanning tree) depends on the spanning tree we computed, which depends on Bor\r{u}vka's tie-breaking, which depends on processor scheduling. Two runs of the same algorithm on the same input might produce different DFS trees - both valid, but different. This is unavoidable.
+
+\subsection{What Is Preserved}
+\label{ssec:preserved}
+
+\begin{itemize}
+  \item Correct parent pointers: every vertex (except the root) has a unique parent, defined by a tree edge in the merged tree.
+  \item Correct DFS numbers: pre-order traversal of the merged tree gives the global DFS numbers.
+  \item Correct subtree sizes: the interval $[\mathtt{dfs}[v], \mathtt{dfs}[v] + \mathtt{size}[v] - 1]$ contains exactly $v$'s descendants.
+  \item Correct edge classification: every non-tree edge is consistently labelled as back, forward, or cross.
+\end{itemize}
+
+\subsection{What Is Sacrificed}
+\label{ssec:sacrificed}
+
+\begin{itemize}
+  \item Specific orderings (e.g.\ ``smallest neighbour first DFS''). Ref to slide~2 noted these are essentially sequential.
+  \item Reproducibility across runs: the same input gives different (but all valid) DFS trees on different runs.
+  \item The exact tree some sequential implementations expect (some textbook Tarjan SCC code assumes a specific tree).
+\end{itemize}
+
+\subsection{When This Matters and When It Does Not}
+\label{ssec:when-matters}
+
+Algorithms that depend on a \emph{specific} DFS tree (rare in practice) cannot directly use this parallel DFS. Algorithms that need only \emph{any valid} DFS tree (the vast majority - connectivity, MST verification, cycle detection, large-scale graph analytics) can use the parallel DFS as a drop-in replacement.
+
+\begin{ppnote}
+For Tarjan's SCC, the standard parallel adaptation is the Forward-Backward (FB) algorithm, which uses parallel BFS rather than parallel DFS. So even though our parallel DFS does not directly produce a Tarjan-compatible tree, the SCC problem itself has a different parallel solution. The lesson: do not feel obligated to re-implement every sequential algorithm in parallel; sometimes the right move is to reformulate the problem.
+\end{ppnote}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Summary}
+\label{sec:summary}
+
+Let us bring it all together. Here is the through-line of the entire lecture.
+
+Parallel DFS is hard because depth-first exploration is inherently a chain of dependencies along the deepest path. We acknowledged this honestly: the naive ``explore neighbours simultaneously'' degenerates into BFS, and the path graph is the worst-case witness. So we redefined success: not the same DFS tree as sequential, but a valid DFS tree.
+
+Work Pool Parallel Search was our first approximate algorithm. A shared concurrent stack, $p$ processors popping and expanding, CAS to claim vertices. It produces a depth-biased spanning tree - useful for many applications, but not a strict DFS tree. The depth bias comes from LIFO order on the bag.
+
+The serious algorithm is divide and conquer. Five high-level steps: spine, components, attachment, recursion, merge. Each step is a parallel sub-routine, and together they give a span of $O(\log^3 n)$ on $O((V+E)\log n)$ work.
+
+Step 1 finds the spine. We compute a spanning tree using parallel Kruskal's, which uses parallel merge sort plus Bor\r{u}vka rounds plus parallel Union-Find with pointer jumping. Each Bor\r{u}vka round halves the component count, so $O(\log n)$ rounds suffice. Then we run the Euler Tour technique to convert the tree into a linear sequence of arcs, and parallel list ranking via prefix sum to find the deepest leaf and extract the spine.
+
+Steps 2 and 3 find off-spine components and assign each to its deepest spine attachment vertex. The pointer-jumping construction of $\mathtt{off\_parent}$ is the same trick we used for Union-Find, just on a different array. Attachment to the deepest spine vertex preserves DFS pre-order; attachment to a shallower spine vertex would violate it.
+
+Step 4 recurses into each component independently in parallel. Components share no vertices (they were defined as the connected pieces after spine removal), so the recursive calls are embarrassingly parallel. Base cases are singletons.
+
+Step 5 merges everything. Three invariants: attachment edges become tree edges; pre-order numbering with spine-then-block; edges classified by interval comparisons. Global DFS numbers come from a parallel prefix sum on the interleaved spine-and-block contribution array. Edge classification is $O(1)$ per edge given the DFS numbers and subtree sizes.
+
+\paragraph{The through-line.} Every parallel sub-routine in this lecture is one of three primitives: parallel reduction, parallel prefix sum (scan), or pointer jumping. Bor\r{u}vka rounds are reductions. List ranking is a prefix sum. Path compression in Union-Find is pointer jumping. Off-spine component identification is pointer jumping. Global DFS numbering is a prefix sum. Once you internalise these three primitives, every step of the algorithm decomposes into simple parts. The achievement of the algorithm is not the cleverness of any one step, but the structural insight that a DFS tree decomposes naturally into a spine plus parallel-recursive sub-problems.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Practice Questions with Solutions}
+\label{sec:practice}
+
+\subsection*{Q1 - Conceptual: Why is DFS Harder to Parallelise than BFS?}
+
+DFS produces a sequential chain of discoveries along the deepest path: visit $v_1$, then $v_2$ which depends on $v_1$, then $v_3$ which depends on $v_2$, and so on. There is no way to parallelise that chain because each step depends on the previous step having completed.
+
+BFS, by contrast, processes the graph in distance layers from the source. Every vertex at distance $k$ is visited after every vertex at distance $k-1$, but \emph{within a layer}, vertices are independent. Layer $k$ can be expanded in parallel from layer $k-1$ in $O(\log n)$ time per layer using a parallel scan. Total span is $O(D \log n)$ where $D$ is the diameter - which is $O(\log n)$ for many real graphs.
+
+The key insight: BFS has a natural per-layer parallelism. DFS does not have any analogous per-something parallelism. Your first instinct may have been ``surely DFS has \emph{some} parallelism we can extract.'' That instinct is right - the divide-and-conquer algorithm in this lecture finds it - but the parallelism is structural (independent components), not chain-level (independent depth steps).
+
+\subsection*{Q2 - Conceptual: What Does Work Pool Guarantee?}
+
+Work Pool guarantees: every reachable vertex is visited exactly once (CAS ensures this); the result is a spanning tree of the reachable subgraph; depth-biased exploration in practice (LIFO stack).
+
+Work Pool does NOT guarantee: the same tree as sequential DFS; valid back-edge / forward-edge / cross-edge classification under the resulting tree; deterministic output across runs.
+
+\paragraph{Counterexample.} Graph $A{\to}B$, $A{\to}C$, $B{\to}D$, $C{\to}D$. Sequential DFS from $A$ (assuming $B$ before $C$ in adjacency order) gives parent pointers $\mathtt{parent}[B]=A$, $\mathtt{parent}[D]=B$, $\mathtt{parent}[C]=A$. With Work Pool and 2 processors, $P_1$ and $P_2$ might claim $D$ in either order: if $P_2$ wins via $C$, we get $\mathtt{parent}[D]=C$. The resulting spanning tree is valid but not the sequential DFS tree. Key insight: any algorithm whose output depends on race winners cannot be deterministic.
+
+\subsection*{Q3 - Technical: Why Does Bor\r{u}vka Halve Components?}
+
+Each round, every component picks one outgoing edge - the cheapest one. The selected edges form a graph $H$ on the current components, where each component-vertex has out-degree exactly $1$.
+
+\paragraph{Claim.} The number of components after the round is at most $k/2$, where $k$ is the number before.
+
+\paragraph{Proof.} Consider $H$. Every node has out-degree $1$, so $H$ has $k$ edges (with multiplicities, but each unique edge appears at most twice since two components can pick the same edge). Each connected component of $H$ has at least $2$ component-vertices (because a single vertex with out-degree $1$ points to another vertex). After contraction along the edges of $H$, the components of $H$ collapse into super-components. Each super-component absorbs at least $2$ original components, so the number of super-components is at most $k/2$.
+
+Total rounds: $\log_2 k = O(\log n)$. Key insight: the at-least-doubling argument is tight - in a path of components, every alternate pair merges per round.
+
+\subsection*{Q4 - Conceptual: Why Does Kruskal Parallelise but Prim Does Not?}
+
+Sequential Kruskal sorts edges and considers them in weight order. Each edge's decision depends only on whether the two endpoints are already connected - a Union-Find query. The decisions for different edges are independent of each other (in terms of correctness; they may share Union-Find state).
+
+Sequential Prim grows a single tree from a source. The next edge to add depends on the current tree's frontier - which depends on the previous edge addition. There is a hard sequential dependency: edge $i+1$'s identity depends on edge $i$'s effect on the frontier.
+
+The structural difference: Kruskal's edge order is fixed (by weight) before any Union runs. Prim's edge order is determined dynamically, one at a time. Bor\r{u}vka exploits the same insight as Kruskal but makes the parallelism explicit by letting all components pick their cheapest edge simultaneously.
+
+There is no known way to parallelise Prim with anywhere near the elegance of Bor\r{u}vka. Key insight: the right algorithmic structure for parallelism is whatever decouples decisions into independent ones.
+
+\subsection*{Q5 - Conceptual: Role of CAS in Parallel Union-Find}
+
+In sequential Union-Find, $\mathtt{parent}[u] = v$ is a simple write. In parallel Union-Find, two processors might race: $P_1$ wants $\mathtt{parent}[u] = v_1$ while $P_2$ wants $\mathtt{parent}[u] = v_2$. Without atomicity, the result depends on which write happens last - potentially leaving $\mathtt{parent}[u]$ pointing to the wrong root, breaking the forest invariant.
+
+CAS prevents this. The pattern is: read the current parent, propose a new parent based on rank, then $\mathtt{CAS}(\&\mathtt{parent}[u], \text{old}, \text{new})$. If the CAS succeeds, our write committed; if it fails, someone else wrote first and we re-read and retry. The forest stays valid because every write is conditional on the previous state.
+
+The race condition CAS prevents: lost-update races where two processors both think they are the winner but the second write silently overwrites the first. Key insight: CAS replaces ``write'' with ``write conditional on no one else having written.''
+
+\subsection*{Q6 - Conceptual: Why Deepest Spine Vertex, Not Shallowest?}
+
+DFS pre-order numbering requires that when we enter a vertex $s$, we explore $s$'s subtree fully before returning. In a sequential DFS, when the algorithm is at spine vertex $s_k$ and is about to retreat, if any neighbour in $C_i$ is unvisited, the algorithm dives into it - $C_i$ becomes a subtree of $s_k$.
+
+The component $C_i$ might touch multiple spine vertices (say $s_a$ and $s_b$ with $a < b$). A sequential DFS would have visited $s_a$ first, but the visit to $C_i$ happens at the deepest spine vertex it touches, $s_b$. Why? Because when the algorithm was at $s_a$, it dove deeper along the spine instead of into $C_i$ (otherwise the spine wouldn't be the spine). The component is only ``returned to'' at $s_b$ on the way back up.
+
+Attaching to the shallowest spine vertex would mean $C_i$'s DFS numbers come right after $s_a$'s, violating the pre-order property at $s_b$. Attaching to the deepest preserves correctness. Key insight: deepest attachment respects the ``go deep first, then handle hanging branches on the way up'' pattern of DFS.
+
+\subsection*{Q7 - Conceptual: What Did We Sacrifice?}
+
+We sacrificed the specific tree a sequential DFS would produce. The spine selection depends on the spanning tree, which depends on Bor\r{u}vka's tie-breaking, which is non-deterministic across parallel runs. Different runs may produce different DFS trees, even on the same input.
+
+This matters when the downstream algorithm depends on the specific DFS tree. For example, some implementations of Tarjan's SCC use the property that low-link values are computed during the DFS; if our DFS tree differs, the low-link computations are different (though the final SCC partition is the same).
+
+This does NOT matter for: connectivity testing (any valid spanning tree suffices), cycle detection (presence of any back edge), MST verification, large-scale graph analytics. For these applications, our parallel DFS is a drop-in replacement. Key insight: choose the algorithm based on what the next step actually needs, not on textbook tradition.
+
+\subsection*{Q8 - Conceptual: Why Does Euler Tour Work on Trees but Not Graphs?}
+
+The Euler Tour technique converts a tree into a linear sequence of arcs by visiting every edge twice (once down, once up) in DFS order. This gives a $2(n-1)$-length sequence with a well-defined $\mathtt{next}$ pointer for each arc - a tree DFS visits each edge exactly twice and the visit order is uniquely determined by the tree structure plus an adjacency-list ordering at each node.
+
+A general graph has cycles, so a DFS-like traversal would visit the same edge potentially many times or have ambiguous visit order (which back-edge do we take and when?). The clean ``each edge contributes exactly two arcs'' structure breaks. Worse, the prefix-sum interpretation (cumulative depth at each position) only makes sense if the underlying structure is a tree.
+
+For general graphs, related techniques exist (graph contraction, Eulerian-circuit decomposition for graphs where every vertex has even degree), but they do not have the linear-sequence simplicity of the tree Euler Tour. Key insight: the Euler Tour exploits the fact that a tree DFS has exactly $2(n-1)$ arc traversals in a determined order.
+
+\subsection*{Q9 - Technical: Derive Work and Span of Parallel Merge Sort.}
+
+We have $E$ edges to sort.
+
+\textbf{Local sort phase.} Split $E$ edges across $p$ processors, each sorting a chunk of $E/p$ in $O((E/p) \log(E/p))$ time. Total work: $p \cdot (E/p) \log(E/p) = O(E \log E)$. Span: $O((E/p) \log(E/p))$ - one chunk's sort time.
+
+\textbf{Merge phase.} Pairwise merge in $\log p$ rounds. Round $r$ has $p/2^r$ pairs of arrays of size $E \cdot 2^r / p$ each. Work per round: $O(E)$ (each element participates in one merge). Total work over all rounds: $O(E \log p)$.
+
+Span of one merge of two arrays of size $m$: $O(\log^2 m)$ - the parallel merge with median pivot has $\log m$ levels of recursion, each doing a binary search of cost $\log m$. Round $r$'s span: $O(\log^2(E \cdot 2^r / p))$. The sum across rounds is dominated by the last round's $O(\log^2 E)$.
+
+\textbf{Total.} Work $= O(E \log E)$. Span $= O((E/p) \log(E/p) + \log^2 E)$. For $p = O(E / \log E)$, span $= O(\log^2 E)$. Key insight: parallel merge sort's span is $\log^2 E$, not $\log E$ - the binary search inside parallel merge contributes the extra $\log$.
+
+\subsection*{Q10 - Technical: Span of the Full D\&C Parallel DFS.}
+
+Each level of recursion does:
+\begin{itemize}
+  \item Parallel Kruskal's: span $O(\log^2 n)$.
+  \item Euler Tour + list ranking: span $O(\log n)$.
+  \item Off-spine components: span $O(\log n)$.
+  \item Component assignment: span $O(\log n)$.
+  \item Tree merging (after recursion): span $O(\log n)$.
+\end{itemize}
+Total per-level span: $O(\log^2 n)$.
+
+Recursion depth: in the worst case, where the spine has length $L$ and the recursive sub-problems each have $\Theta(n / L)$ vertices, the recursion has depth $O(\log n)$ - because component sizes shrink by at least a constant factor each level.
+
+Total span: $O(\log n) \cdot O(\log^2 n) = O(\log^3 n)$. Key insight: the cubic-log span comes from $\log n$ recursion levels each with $\log^2 n$ Kruskal's work.
+
+\subsection*{Q11 - Technical: Prove Subtree Interval Property.}
+
+\paragraph{Claim.} For any vertex $v$ in a DFS tree, the set $\{\mathrm{dfs}[w] : w \text{ is a descendant of } v\}$ equals the integer interval $[\mathrm{dfs}[v], \mathrm{dfs}[v] + \mathrm{size}[v] - 1]$.
+
+\paragraph{Proof.} By induction on the structure of the DFS tree.
+
+\textbf{Base case.} $v$ is a leaf. Then $v$ has no descendants other than itself, $\mathrm{size}[v] = 1$, and the only descendant has $\mathrm{dfs} = \mathrm{dfs}[v]$. The interval $[\mathrm{dfs}[v], \mathrm{dfs}[v]]$ contains exactly this single value.
+
+\textbf{Inductive step.} $v$ has children $c_1, c_2, \ldots, c_k$. The DFS visits $v$ first (assigning $\mathrm{dfs}[v]$), then recurses into $c_1$ (assigning $\mathrm{dfs}[c_1] = \mathrm{dfs}[v] + 1$), exhausts $c_1$'s subtree, then recurses into $c_2$ (with $\mathrm{dfs}[c_2] = \mathrm{dfs}[v] + 1 + \mathrm{size}[c_1]$), and so on.
+
+By induction, $c_i$'s subtree occupies the interval $[\mathrm{dfs}[c_i], \mathrm{dfs}[c_i] + \mathrm{size}[c_i] - 1]$. The disjoint union of $\{\mathrm{dfs}[v]\}$ with all $c_i$'s subtree intervals gives a contiguous range $[\mathrm{dfs}[v], \mathrm{dfs}[v] + 1 + \sum_i \mathrm{size}[c_i] - 1]$. Since $\mathrm{size}[v] = 1 + \sum_i \mathrm{size}[c_i]$, this is exactly $[\mathrm{dfs}[v], \mathrm{dfs}[v] + \mathrm{size}[v] - 1]$. $\square$
+
+Key insight: pre-order DFS visits a subtree in a contiguous range of DFS numbers because the DFS dives in and stays until done.
+
+\subsection*{Q12 - Technical: Recursion Depth and Work for Spine $L$, $k$ Components.}
+
+Suppose at the top level the spine has length $L$ and there are $k$ components, each of size $n/k$.
+
+\paragraph{Per level.} The work is dominated by parallel Kruskal's on the input subgraph: $O((V+E) \log n)$. At the top level, this is $O((n + m) \log n)$ for $V = n$ and $E = m$.
+
+\paragraph{Recursion depth.} Each recursive call works on a sub-problem of size $n/k$. After $r$ levels, sub-problem size is $n/k^r$. Recursion bottoms out when sub-problem size is $1$, so $r = \log_k n$ levels.
+
+\paragraph{Total work.} If the work per level scales linearly with sub-problem size, total work across all levels is $O(n \log n) \cdot \log_k n / \log_k n = O((V+E) \log n)$ - the levels' work telescopes because each level processes the same total volume of nodes/edges (just split across components).
+
+Key insight: as long as components are non-trivially smaller than the parent, recursion depth is $O(\log n)$ and total work is dominated by one level's work.
+
+\subsection*{Q13 - Technical: Brent's Theorem Applied to D\&C DFS.}
+
+Brent's theorem: $T_p = O(W/p + S)$. For our algorithm: $W = O((V+E) \log n)$ and $S = O(\log^3 n)$.
+
+\[
+T_p = O\!\left(\frac{(V+E) \log n}{p} + \log^3 n\right).
+\]
+
+Adding more processors helps as long as $W/p \gg S$, i.e., $p \ll W/S = (V+E) \log n / \log^3 n = (V+E) / \log^2 n$.
+
+For $V + E = 10^9$ and $\log n \approx 30$: $p^* \approx 10^9 / 900 \approx 10^6$. Past a million processors, more processors give diminishing returns; the span dominates.
+
+Key insight: span sets the parallelism ceiling. To break it, you would need a lower-span algorithm, not more processors.
+
+\subsection*{Q14 - Technical: Connectivity Without MST.}
+
+Parallel connected components without computing the MST: just run Bor\r{u}vka rounds on the unweighted graph (or treat all edges as weight $1$). Each round halves component count, so $O(\log n)$ rounds suffice. Each round costs $O(E)$ work and $O(\log n)$ span. Total: $O(E \log n)$ work, $O(\log^2 n)$ span.
+
+Compared to parallel DFS: connectivity has the same work bound but $O(\log n)$ better span ($\log^2$ vs $\log^3$). This makes sense: connectivity is a strict sub-problem of computing a DFS tree. We do not need spine extraction, recursive DFS, or merging - just component identification.
+
+Key insight: if you only need connectivity, do not pay for a full DFS; pay for the smaller problem.
+
+\subsection*{Q15 - Technical: Pointer Jumping Rounds for Path of Length $k$.}
+
+\paragraph{Claim.} Pointer jumping flattens a path of length $k$ (i.e., $k+1$ nodes pointing $1 \to 2 \to 3 \to \cdots \to k+1$) in $\lceil \log_2(k+1) \rceil$ rounds.
+
+\paragraph{Proof.} After round $r$, every node points to its $2^r$-th ancestor (or to the root if the root is closer than $2^r$ steps). At node $1$, after round $r = \lceil \log_2 (k+1) \rceil$, $2^r \geq k+1$, so node $1$ points directly to node $k+1$. Similarly for all other nodes.
+
+Inductive argument: in round $r+1$, we set $\mathtt{parent}[v] = \mathtt{parent}[\mathtt{parent}[v]]$. If $\mathtt{parent}[v]$ was the $2^r$-th ancestor of $v$, the parent of that is the $2 \cdot 2^r = 2^{r+1}$-th ancestor of $v$.
+
+Total rounds: $O(\log k)$. Key insight: pointer jumping is exponential telescoping - each round doubles the reach.
+
+\subsection*{Q16 - Trace: Full D\&C Parallel DFS on a Small Graph.}
+
+\paragraph{Input.} Nodes $\{1,2,3,4,5,6\}$, edges $(1,2)w{=}1$, $(1,3)w{=}5$, $(2,4)w{=}2$, $(2,5)w{=}6$, $(3,6)w{=}3$, $(4,5)w{=}4$.
+
+\paragraph{Step 1a: Parallel Kruskal.}
+
+Bor\r{u}vka Round 1 picks per-vertex minimum outgoing edges:
+\begin{itemize}
+  \item Vertex 1: cheapest $(1,2)w{=}1$
+  \item Vertex 2: cheapest $(1,2)w{=}1$ [duplicate of vertex 1's pick]
+  \item Vertex 3: cheapest $(3,6)w{=}3$
+  \item Vertex 4: cheapest $(2,4)w{=}2$
+  \item Vertex 5: cheapest $(4,5)w{=}4$
+  \item Vertex 6: cheapest $(3,6)w{=}3$ [duplicate of vertex 3's pick]
+\end{itemize}
+After deduplication: $(1,2), (3,6), (2,4), (4,5)$. After Union: components $\{1,2,4,5\}$ and $\{3,6\}$.
+
+Round 2: cheapest cross-component edge. Candidates: $(1,3)w{=}5$ and $(2,5){\to}$same-component, etc. The only cross-component edge is $(1,3)w{=}5$. Add it. Final spanning tree: $\{(1,2), (2,4), (3,6), (4,5), (1,3)\}$ with weights $\{1,2,3,4,5\}$.
+
+\paragraph{Step 1b: Spine via Euler Tour.}
+
+Tree rooted at $1$: child $2$ (edge 1), child $3$ (edge 5). $2$'s children: $4$ (edge 2). $4$'s children: $5$ (edge 4). $3$'s children: $6$ (edge 3).
+
+Path-weights: $1{\to}2{\to}4{\to}5$ has weight $1+2+4=7$. $1{\to}3{\to}6$ has weight $5+3=8$. Deepest leaf is $6$ with weight 8. Spine: $1 \to 3 \to 6$.
+
+The algorithm uses ``deepest by accumulated weight,'' which corresponds to the slide example. If we used ``deepest by hop count,'' the chain $1{\to}2{\to}4{\to}5$ would be deeper. The lecture's prefix-sum scheme uses cumulative weight. Spine = $1 \to 3 \to 6$.
+
+\paragraph{Step 2: Off-spine components.}
+
+After contracting $\{1, 3, 6\}$: remaining vertices $\{2, 4, 5\}$ with tree edges $(2,4)$, $(4,5)$ and graph edges $(1,2), (2,5)$. The tree's parent of $2$ is $1$ (spine), so $\mathtt{off\_parent}[2] = 2$. Then $\mathtt{off\_parent}[4] = 2$ and $\mathtt{off\_parent}[5] = 4 \to 2$ after pointer jumping. One component $\mathtt{comp\_1} = \{2, 4, 5\}$ with root $2$.
+
+\paragraph{Step 3: Attachment.}
+
+$\mathtt{comp\_1}$ touches the spine at vertex $1$ via edge $(1,2)$ and at vertex $3$? Edge $(2,5)$ is internal. No edges from $\{2,4,5\}$ to $3$ or $6$. So attaches only at $1$ ($\mathrm{spine.d}{=}0$).
+
+\paragraph{Step 4: Recursive DFS on $\{2,4,5\}$ with root $2$.}
+
+Sub-graph: $\{2,4,5\}$ with edges $(2,4)$, $(4,5)$, $(2,5)$. Recursive call. Let us run the algorithm on it.
+
+Spanning tree: pick lightest edges. $(2,4)w{=}2$, $(4,5)w{=}4$ - that gives a 3-vertex tree. Spine: $2 \to 4 \to 5$ (single path, weight $2+4=6$). No off-spine components. Local DFS\#: $2{=}0$, $4{=}1$, $5{=}2$.
+
+\paragraph{Step 5: Merge.}
+
+Spine $1 \to 3 \to 6$:
+\begin{itemize}
+  \item spine\_pos: $1{=}0$, $3{=}1$, $6{=}2$
+  \item local DFS\#: $1{=}0$, $3{=}1$, $6{=}2$
+  \item block sizes: $\mathrm{block}(1){=}3$ (the comp $\{2,4,5\}$), $\mathrm{block}(3){=}0$, $\mathrm{block}(6){=}0$
+\end{itemize}
+
+Contribution array: $[1, 3, 1, 0, 1, 0]$ where the $3$ is the block at position 1.
+
+Blocks contribute their sizes, not individual ones. The contribution array has $1$ for each spine slot and the block's size for each block slot. So: $[1, 3, 1, 0, 1, 0]$. Exclusive prefix sum: $[0, 1, 4, 5, 5, 6]$. Spine 1 gets DFS\# 0, block of 1 covers DFS\#s 1,2,3, spine 3 gets DFS\# 4, spine 6 gets DFS\# 5.
+
+Final assignment:
+\begin{itemize}
+  \item $1{:}0$, $2{:}1$, $4{:}2$, $5{:}3$, $3{:}4$, $6{:}5$.
+\end{itemize}
+
+Pre-order: $1, 2, 4, 5, 3, 6$. Key insight: this is exactly what a sequential DFS would produce if the adjacency list ordered $2$ before $3$ at vertex $1$.
+
+\subsection*{Q17 - Trace: Bor\r{u}vka Round 1 on Q16 Graph.}
+
+Per vertex, sort incident edges by weight:
+\begin{itemize}
+  \item 1: $(1,2)w{=}1$, $(1,3)w{=}5$. Min: $(1,2)$. Vote: $(1,2)$.
+  \item 2: $(1,2)w{=}1$, $(2,4)w{=}2$, $(2,5)w{=}6$. Min: $(1,2)$. Vote: $(1,2)$.
+  \item 3: $(3,6)w{=}3$, $(1,3)w{=}5$. Min: $(3,6)$. Vote: $(3,6)$.
+  \item 4: $(2,4)w{=}2$, $(4,5)w{=}4$. Min: $(2,4)$. Vote: $(2,4)$.
+  \item 5: $(4,5)w{=}4$, $(2,5)w{=}6$. Min: $(4,5)$. Vote: $(4,5)$.
+  \item 6: $(3,6)w{=}3$. Min: $(3,6)$. Vote: $(3,6)$.
+\end{itemize}
+
+Collected votes: $\{(1,2), (1,2), (3,6), (2,4), (4,5), (3,6)\}$. Duplicates: $(1,2)$ from vertex 1 and 2; $(3,6)$ from vertex 3 and 6.
+
+After deduplication: $\{(1,2), (3,6), (2,4), (4,5)\}$. After Union: $\{1,2,4,5\}$ and $\{3,6\}$. Two components after Round 1.
+
+Key insight: even in a small graph, every Bor\r{u}vka round produces duplicates that need explicit deduplication - it is not optional.
+
+\subsection*{Q18 - Trace: Verify List Ranking on Slide 14/15 Tour.}
+
+Initial values from Ref to slide~15:
+\[
+\mathtt{acc} = [4, 6, 7, 0, 0, 3, 0, 0, 2, 0]
+\]
+\[
+\mathtt{nxt} = [1, 2, 3, 4, 5, 6, 7, 8, 9, \text{NIL}]
+\]
+
+Round 1 of pointer jumping: each $i$ does $\mathtt{acc}[i] += \mathtt{acc}[\mathtt{nxt}[i]]$ and $\mathtt{nxt}[i] = \mathtt{nxt}[\mathtt{nxt}[i]]$.
+
+After Round 1:
+\begin{itemize}
+  \item Pos 0: acc $= 4 + 6 = 10$, nxt $\to 2$.
+  \item Pos 1: acc $= 6 + 7 = 13$, nxt $\to 3$.
+  \item Pos 2: acc $= 7 + 0 = 7$, nxt $\to 4$.
+  \item Pos 3: acc $= 0 + 0 = 0$, nxt $\to 5$.
+  \item Pos 4: acc $= 0 + 3 = 3$, nxt $\to 6$.
+  \item Pos 5: acc $= 3 + 0 = 3$, nxt $\to 7$.
+  \item Pos 6: acc $= 0 + 0 = 0$, nxt $\to 8$.
+  \item Pos 7: acc $= 0 + 2 = 2$, nxt $\to 9$.
+  \item Pos 8: acc $= 2 + 0 = 2$, nxt $\to$ NIL.
+  \item Pos 9: acc $= 0$, nxt $\to$ NIL.
+\end{itemize}
+
+After Round 2: each $i$ does the same, but now nxt jumps further.
+
+After enough rounds ($O(\log n)$, here $4$ rounds for $n{=}10$), the values converge to the prefix sums shown in the slide: $[4, 10, 17, 17, 17, 20, 20, 20, 22, 22]$.
+
+The maximum during a down arc occurs at position 2 (acc $= 17$, arc $D{\to}F$). $F$ is the deepest leaf with cumulative weight $4 + 6 + 7 = 17$.
+
+Key insight: the ``maximum during a down arc'' filter is essential - up arcs hold the same accumulated values but the depth is being decreased afterward (we are returning).
+
+\subsection*{Q19 - Trace: Classify Non-Tree Edges in Running Example.}
+
+Final global DFS\#s: $A{=}0$, $C{=}1$, $B{=}2$, $E{=}3$, $D{=}4$, $F{=}5$. Subtree sizes (computed from the tree): $A{=}6$ (whole tree), $C{=}1$, $B{=}4$ (subtree $\{B,E,D,F\}$), $E{=}1$, $D{=}2$ (subtree $\{D,F\}$), $F{=}1$.
+
+\paragraph{Edge $(A, B)$ with $w{=}4$.} This is a tree edge in our spanning tree (it was selected in Round 2). Skip.
+
+\paragraph{Edge $(C, E)$ with $w{=}10$.} Non-tree. $\mathrm{dfs}[C]{=}1$, $\mathrm{dfs}[E]{=}3$.
+\begin{itemize}
+  \item Forward test: $\mathrm{dfs}[C] < \mathrm{dfs}[E]$? Yes ($1 < 3$). And $\mathrm{dfs}[E] \leq \mathrm{dfs}[C] + \mathrm{size}[C] - 1 = 1 + 1 - 1 = 1$? No ($3 > 1$). NOT forward.
+  \item Back test: $\mathrm{dfs}[E] < \mathrm{dfs}[C]$? No. NOT back.
+  \item Therefore: \textbf{cross edge}.
+\end{itemize}
+
+\paragraph{Edge $(B, C)$ with $w{=}5$.} Non-tree. $\mathrm{dfs}[B]{=}2$, $\mathrm{dfs}[C]{=}1$.
+\begin{itemize}
+  \item Forward test: $\mathrm{dfs}[B] < \mathrm{dfs}[C]$? No ($2 > 1$). NOT forward.
+  \item Back test: $\mathrm{dfs}[C] < \mathrm{dfs}[B]$? Yes. And $\mathrm{dfs}[B] \leq \mathrm{dfs}[C] + \mathrm{size}[C] - 1 = 1 + 1 - 1 = 1$? No ($2 > 1$). NOT back.
+  \item Therefore: \textbf{cross edge}.
+\end{itemize}
+
+\paragraph{Edge $(C, D)$ with $w{=}8$.} $\mathrm{dfs}[C]{=}1$, $\mathrm{dfs}[D]{=}4$. Forward? $1<4$ and $4 \leq 1+1-1=1$? No. Back? $4 > 1$. NOT either. Cross edge.
+
+Key insight: in the merged DFS tree, $C$ is a child of $A$ (it forms a separate branch), and $\{B, E, D, F\}$ form the spine branch. So edges from $C$ to anything in the $B$ branch are cross edges by construction.
+
+\subsection*{Q20 - Trace: Work Pool Race Producing Non-DFS Tree.}
+
+\paragraph{Graph.} $V = \{S, X, Y, Z\}$, edges $(S,X)$, $(S,Y)$, $(X,Y)$, $(Y,Z)$, $(X,Z)$.
+
+\paragraph{Sequential DFS from $S$ (X first in adjacency).} Visit $S$, $X$, $Y$ (via $X{\to}Y$), $Z$ (via $Y{\to}Z$). Tree: $\mathrm{parent}[X]=S$, $\mathrm{parent}[Y]=X$, $\mathrm{parent}[Z]=Y$. Edges classified: $(S,X)$ tree, $(S,Y)$ back from $Y$ - depends on adjacency order. If $X$ comes before $Y$ in $S$'s list, sequential goes deeper through $X$ first. The tree above is one valid sequential outcome.
+
+\paragraph{Work Pool execution.} Initialize bag $= \{S\}$.
+\begin{itemize}
+  \item Round 1: $P_1$ pops $S$. Pushes $X$ (CAS visited[X] succeeds, parent[X]=S) and $Y$ (CAS visited[Y] succeeds, parent[Y]=S).
+  \item Round 2: $P_1$ pops $Y$ (top of stack); $P_2$ pops $X$ simultaneously. $P_1$ tries to claim $Z$ via $Y{\to}Z$: CAS succeeds, parent[Z]=Y. $P_2$ tries to claim $Z$ via $X{\to}Z$: CAS fails. $P_2$ also tries $Y$ via $X{\to}Y$: $Y$ already visited, skip.
+\end{itemize}
+
+\paragraph{Resulting tree.} parent[X]=S, parent[Y]=S, parent[Z]=Y. Both $X$ and $Y$ are children of $S$ in this Work Pool tree. But sequential DFS (with $X$ before $Y$ in $S$'s list) made $Y$ a child of $X$, not $S$. The two trees differ.
+
+\paragraph{Why this is not a valid DFS tree.} In the Work Pool tree, the edge $(X, Y)$ is a non-tree edge between siblings. Both endpoints have DFS numbers close together but neither is an ancestor of the other. By our edge classification, it would be a cross edge. But in a true DFS tree, no edge can be a cross edge between siblings - DFS would have traversed the edge in one direction or the other and made one a descendant of the other.
+
+Key insight: Work Pool's sibling-edge problem is exactly why it fails to produce a valid DFS tree. The race lets siblings exist where DFS would force a parent-child relationship.
+
+\subsection*{Q21 - Comparison: Parallel BFS vs Parallel DFS.}
+
+Parallel BFS is much more naturally parallel. Each layer is independent of the others within itself; layer $k+1$ depends only on layer $k$. This gives natural per-layer parallelism, with span $O(D \log n)$ where $D$ is graph diameter.
+
+Parallel DFS has no analog of layers. The natural parallelism (independent components) is structural and requires the divide-and-conquer construction we built. Span is $O(\log^3 n)$ for the D\&C version.
+
+This tells us that ``embarrassingly parallel'' graph problems are those whose natural structure has many independent sub-problems exposed at every step. BFS exposes them as layers; DFS hides them inside the depth-first ordering. The harder you have to work to find independent sub-problems, the worse the parallel complexity. Key insight: parallel-friendliness of an algorithm is determined by how easily its dependency graph decomposes.
+
+\subsection*{Q22 - Comparison: Parallel Kruskal vs Parallel Prim.}
+
+Parallel Kruskal (via Bor\r{u}vka): work $O(E \log n)$, span $O(\log^2 n)$. The parallelism comes from per-component independence in each round.
+
+Parallel Prim: there is no efficient parallel Prim's algorithm. The next-edge selection at every step depends on the current frontier, which in turn depends on the previous step's edge addition. This is a hard sequential dependency.
+
+The state of the art for parallel MST is randomised parallel algorithms based on Bor\r{u}vka's idea (e.g., Karger-Klein-Tarjan): $O((V+E))$ work and $O(\log n)$ span on randomised CRCW PRAM. Parallel DFS, by contrast, has $O((V+E) \log n)$ work and $O(\log^3 n)$ span. MST is fundamentally easier to parallelise than DFS, despite both being graph problems with similar sequential complexity.
+
+Key insight: sequential complexity is a poor predictor of parallel complexity.
+
+\subsection*{Q23 - Comparison: Euler Tour for Subtree Sums.}
+
+To compute subtree sums, where each node has a value $w_v$ and we want $S_v = \sum_{u \in \text{subtree}(v)} w_u$:
+
+\begin{enumerate}
+  \item Build the Euler Tour with two arc copies per edge.
+  \item Assign weights: every \emph{node} value $w_v$ is associated with the down-arc \emph{into} $v$. (Each $w_v$ is counted once when entering $v$.)
+  \item Compute prefix sums via parallel list ranking.
+  \item For node $v$ with down-arc-in at position $p$ and up-arc-out at position $q$, the subtree sum $S_v = \mathtt{prefix}[q] - \mathtt{prefix}[p-1]$ - the difference of prefix sums brackets exactly $v$'s subtree's worth of contributions.
+\end{enumerate}
+
+What changes from depth-finding list ranking: instead of looking for the maximum, we just record prefix values at specific positions and take differences. The same parallel list ranking does the heavy lifting.
+
+Key insight: the Euler Tour technique parallelises any tree DP that can be expressed as a prefix or range query along the tour.
+
+\subsection*{Q24 - Design: Maximising Spine Length.}
+
+Long spine = many independent components hanging off = more parallelism in the recursive step. So we want spines that are as long as possible.
+
+\paragraph{Strategy 1: Longest path.} Use the longest path in the spanning tree as the spine. Computing this is itself a tree DP: at each node, the longest path through it is the sum of its top two child-subtree depths. Parallel via Euler Tour and list ranking: $O(\log n)$ span.
+
+\paragraph{Strategy 2: Heavy path decomposition.} Use the heavy child (largest subtree) at each node, forming a chain. Each chain is a spine in its own subtree. Multiple spines simultaneously.
+
+\paragraph{Tradeoff.} Strategy 1 gives the absolute longest spine, but might leave skewed components (one big component, many singletons). Strategy 2 gives shorter spines but produces balanced components (each subtree of a heavy path is roughly half the size).
+
+For our recursive D\&C, balanced components are better - they ensure $O(\log n)$ recursion depth. So Strategy 2 (heavy path decomposition) is often preferable in practice, even though Strategy 1 gives the longer single spine.
+
+Key insight: ``longest'' is a local objective; ``balanced sub-problems'' is what controls recursion depth.
+
+\subsection*{Q25 - Design: Disconnected Graph.}
+
+The algorithm assumes connectivity. For a graph with $k$ connected components:
+
+\begin{enumerate}
+  \item Run parallel connected components first (Bor\r{u}vka-only, Section~\ref{sssec:par-uf}-style). Identifies the $k$ components.
+  \item For each component, run the full D\&C parallel DFS on that component independently in parallel. Each gets its own spine, off-spine components, recursion, merge.
+  \item Concatenate the $k$ DFS trees. Assign global DFS numbers by a parallel prefix sum on component sizes: component $i$ gets DFS numbers in $[\sum_{j<i} |V_j|, \sum_{j \leq i} |V_j| - 1]$.
+  \item No cross-edges exist between different connected components by definition, so edge classification is unaffected.
+\end{enumerate}
+
+\paragraph{What changes step by step.}
+\begin{itemize}
+  \item Step 1 (spine): one spine per component.
+  \item Step 2 (off-spine components): independent within each component.
+  \item Step 3 (attachment): unchanged.
+  \item Step 4 (recursion): same, but $k$ root-level recursions in parallel.
+  \item Step 5 (merging): per-component merging, then a global concatenation step.
+\end{itemize}
+
+Parallelism actually \emph{improves} for disconnected graphs because the $k$ components are completely independent, giving $k$-way embarrassing parallelism on top of the within-component parallelism. Key insight: disconnection is a feature for parallelism, not a bug.
+
+
+
+\begin{table}[!htbp]
+\centering
+\section{Contributions}
+\begin{tabular}{l l l}
+\toprule
+\textbf{Name} & \textbf{Enrol. No.} & \textbf{Section} \\
+\midrule
+Saptneel Sharma & 2025CSZ8724 & Sec 2, Sec 9 \\
+Kaustubh Vatsa & 2022EE11151 & Sec 5, Sec 8 \\
+Chirag Kathpalia & 2025MCS2098 & Sec 1, Sec 7 \\
+Satej Shripad Bhave & 2024JCS2039 & Sec 4, Sec 10 \\
+Shreshth Verma & 2025MCS2094 & Sec 3, Sec 6 \\
+\bottomrule
+\end{tabular}
+\end{table}
